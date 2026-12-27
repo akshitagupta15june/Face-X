@@ -1,108 +1,103 @@
 # USAGE
 # python cluster_faces.py --encodings encodings.pickle
 
-# import the necessary packages
-# DBSCAN model for clustering similar encodings
-from sklearn.cluster import DBSCAN
-from imutils import build_montages
-import numpy as np
+from pathlib import Path
 import argparse
 import pickle
+
 import cv2
-import shutil
-import os
-from constants import FACE_DATA_PATH, ENCODINGS_PATH, CLUSTERING_RESULT_PATH
+import numpy as np
+from imutils import build_montages
+from sklearn.cluster import DBSCAN
 
-# add constants file in the code (clustering_result)
-
-def move_image(image,id,labelID):
-	
-	path = CLUSTERING_RESULT_PATH+'/label'+str(labelID)
-	# os.path.exists() method in Python is used to check whether the specified path exists or not.
-	# os.mkdir() method in Python is used to create a directory named path with the specified numeric mode.
-	if os.path.exists(path) == False:
-		os.mkdir(path)
-
-	filename = str(id) +'.jpg'
-	# Using cv2.imwrite() method 
-	# Saving the image 
-	
-	cv2.imwrite(os.path.join(path , filename), image)
-	
-	return
+from constants import CLUSTERING_RESULT_PATH
 
 
-# construct the argument parser and parse the arguments
-ap = argparse.ArgumentParser()
-ap.add_argument("-e", "--encodings", required=True,
-	help="path to serialized db of facial encodings")
-ap.add_argument("-j", "--jobs", type=int, default=-1,
-	help="# of parallel jobs to run (-1 will use all CPUs)")
-args = vars(ap.parse_args())
+def save_face(face, image_id, label_id):
+    """Save a cropped face into its cluster directory."""
+    output_dir = Path(CLUSTERING_RESULT_PATH) / f"label{label_id}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / f"{image_id}.jpg"
+    if face is None or face.size == 0:
+        return
+    if not cv2.imwrite(str(output_path), face):
+        raise OSError(f"Could not save clustered face: {output_path}")
 
-# load the serialized face encodings + bounding box locations from
-# disk/encodings pickle file, then extract the set of encodings to so we can cluster on them
 
-print("[INFO] loading encodings...")
-data = pickle.loads(open(args["encodings"], "rb").read())
-data = np.array(data)
-encodings = [d["encoding"] for d in data]
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-e", "--encodings", required=True,
+                        help="path to serialized database of facial encodings")
+    parser.add_argument("-j", "--jobs", type=int, default=-1,
+                        help="# of parallel jobs to run (-1 uses all CPUs)")
+    parser.add_argument("--eps", type=float, default=0.5,
+                        help="DBSCAN maximum distance between samples")
+    parser.add_argument("--min-samples", type=int, default=2,
+                        help="minimum samples required to form a cluster")
+    args = parser.parse_args()
 
-# cluster the embeddings
-print("[INFO] clustering...")
+    if args.eps <= 0 or args.min_samples < 1:
+        parser.error("--eps must be positive and --min-samples must be at least 1")
 
-# creating DBSCAN object for clustering the encodings with the metric "euclidean"
-clt = DBSCAN(metric="euclidean", n_jobs=args["jobs"])
-clt.fit(encodings)
+    print("[INFO] loading encodings...")
+    with open(args.encodings, "rb") as encoding_file:
+        data = pickle.load(encoding_file)
 
-# determine the total number of unique faces found in the dataset
-# clt.labels_ contains the label ID for all faces in our dataset (i.e., which cluster each face belongs to).
-# To find the unique faces/unique label IDs, used NumPy’s unique function.
-# The result is a list of unique labelIDs
-labelIDs = np.unique(clt.labels_)
+    if not data:
+        parser.error("No face encodings found. Run encode_faces.py on a dataset first.")
 
-# we count the numUniqueFaces . There could potentially be a value of -1 in labelIDs — this value corresponds
-# to the “outlier” class where a 128-d embedding was too far away from any other clusters to be added to it.
-# “outliers” could either be worth examining or simply discarding based on the application of face clustering.
-numUniqueFaces = len(np.where(labelIDs > -1)[0])
-print("[INFO] # unique faces: {}".format(numUniqueFaces))
+    encodings = np.asarray([item["encoding"] for item in data])
+    if encodings.ndim != 2 or len(encodings) == 0:
+        parser.error("Encoding data is empty or has an invalid shape.")
 
-# loop over the unique face integers
-for labelID in labelIDs:
-	# find all indexes into the `data` array that belong to the
-	# current label ID, then randomly sample a maximum of 25 indexes
-	# from the set
-	print("[INFO] faces for face ID: {}".format(labelID))
-	idxs = np.where(clt.labels_ == labelID)[0]
-	idxs = np.random.choice(idxs, size=min(25, len(idxs)),
-		replace=False)
+    print("[INFO] clustering...")
+    clusterer = DBSCAN(
+        eps=args.eps,
+        min_samples=args.min_samples,
+        metric="euclidean",
+        n_jobs=args.jobs,
+    ).fit(encodings)
 
-	# initialize the list of faces to include in the montage
-	faces = []
+    label_ids = np.unique(clusterer.labels_)
+    unique_face_count = len(label_ids[label_ids >= 0])
+    print(f"[INFO] # unique faces: {unique_face_count}")
 
-	# loop over the sampled indexes
-	for i in idxs:
-		# load the input image and extract the face ROI
-		image = cv2.imread(data[i]["imagePath"])
-		(top, right, bottom, left) = data[i]["loc"]
-		face = image[top:bottom, left:right]
+    for label_id in label_ids:
+        indexes = np.where(clusterer.labels_ == label_id)[0]
+        indexes = np.random.choice(indexes, size=min(25, len(indexes)), replace=False)
+        faces = []
 
-		# puting the image in the clustered folder
-		move_image(image,i,labelID)
+        for index in indexes:
+            item = data[index]
+            image = cv2.imread(item["imagePath"])
+            if image is None:
+                print(f"[WARN] Could not read image: {item['imagePath']}")
+                continue
 
-		# force resize the face ROI to 96mx96 and then add it to the
-		# faces montage list
-		face = cv2.resize(face, (96, 96))
-		faces.append(face)
+            top, right, bottom, left = item["loc"]
+            height, width = image.shape[:2]
+            top, bottom = max(0, top), min(height, bottom)
+            left, right = max(0, left), min(width, right)
+            face = image[top:bottom, left:right]
+            if face.size == 0:
+                print(f"[WARN] Empty face crop in: {item['imagePath']}")
+                continue
 
-	# create a montage using 96x96 "tiles" with 5 rows and 5 columns
-	montage = build_montages(faces, (96, 96), (5, 5))[0]
-	
-	# show the output montage
-	title = "Face ID #{}".format(labelID)
-	title = "Unknown Faces" if labelID == -1 else title
-	"""
-	cv2.imshow(title, montage)
-	cv2.waitKey(0)
-	"""
-	cv2.imwrite(os.path.join(CLUSTERING_RESULT_PATH, title+'.jpg'), montage)
+            # Save the detected face crop, rather than duplicating the full image.
+            save_face(face, index, label_id)
+            faces.append(cv2.resize(face, (96, 96)))
+
+        if not faces:
+            print(f"[WARN] No readable face crops for cluster {label_id}; skipping montage.")
+            continue
+
+        montage = build_montages(faces, (96, 96), (5, 5))[0]
+        title = "Unknown Faces" if label_id == -1 else f"Face ID #{label_id}"
+        output_path = Path(CLUSTERING_RESULT_PATH) / f"{title}.jpg"
+        if not cv2.imwrite(str(output_path), montage):
+            raise OSError(f"Could not save montage: {output_path}")
+        print(f"[INFO] saved {output_path}")
+
+
+if __name__ == "__main__":
+    main()
